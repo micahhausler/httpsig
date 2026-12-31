@@ -1,33 +1,40 @@
 # httpsig
 
-A Go implementation of HTTP Message Signatures ([RFC 9421](https://www.rfc-editor.org/rfc/rfc9421)).
+[![Go Reference](https://pkg.go.dev/badge/github.com/micahhausler/httpsig.svg)](https://pkg.go.dev/github.com/micahhausler/httpsig)
 
-The root package provides the wire-level primitives: sign a request with a
-key, parse the signatures on a request, and verify one against a key and
-policy. Key distribution, signature selection, and nonce replay tracking
-belong to the application.
+*Go packages that sign and verify HTTP requests with HTTP Message Signatures ([RFC 9421](https://www.rfc-editor.org/rfc/rfc9421)).*
 
-These packages build on the primitives:
+`httpsig` signs the parts of a request you choose, such as its method, URL, headers, and body, from an `http.Client`.
+On the server, `http.Handler` middleware verifies the signature and passes the handler the identity behind the key.
+Programs that need more control can call the lower-level sign, parse, and verify functions.
+The packages cover requests only, and don't support signed responses or the RFC's `Accept-Signature` field.
 
-- [`sigconfig`](./sigconfig) — serializable configuration: a client's
-  `SigningProfile` and a server's `VerifyPolicy`
-- [`client`](./client) — an `http.RoundTripper` that signs requests per a
-  profile
-- [`server`](./server) — `http.Handler` middleware that verifies requests
-  per a policy
-- [`contentdigest`](./contentdigest) — the `Content-Digest` field of RFC
-  9530, which binds a request body to a signature
-- [`keyscope`](./keyscope) — scoped HMAC signing keys, so a verifier holds a
-  key limited to one scope rather than a long-term secret
+What the packages take care of:
 
-```
-go get github.com/micahhausler/httpsig
-```
+- **Request bodies.** The client signs a digest of the body, and the server rejects a body that doesn't match its digest or whose digest isn't signed.
+- **Algorithm confusion.** The algorithm always comes from the verifier's key, and a signature that names a different one is rejected.
+- **Tested against the RFC.** The test suite includes the request vectors from [Appendix B](https://www.rfc-editor.org/rfc/rfc9421#appendix-B) of RFC 9421.
 
-## Signing
+## Packages
+
+| Package | Use |
+| --- | --- |
+| [`client`](https://pkg.go.dev/github.com/micahhausler/httpsig/client) | Signs outgoing requests, as an `http.RoundTripper` |
+| [`server`](https://pkg.go.dev/github.com/micahhausler/httpsig/server) | Verifies incoming requests, as middleware |
+| [`sigconfig`](https://pkg.go.dev/github.com/micahhausler/httpsig/sigconfig) | Client and server settings, which can be loaded from JSON or YAML |
+| [`keyscope`](https://pkg.go.dev/github.com/micahhausler/httpsig/keyscope) | Derives HMAC keys limited to a scope such as a day or region, as AWS SigV4 does, so a verifier never holds the long-term secret |
+| [`httpsig`](https://pkg.go.dev/github.com/micahhausler/httpsig) | Lower-level sign, parse, and verify functions |
+| [`contentdigest`](https://pkg.go.dev/github.com/micahhausler/httpsig/contentdigest) | Body digests, for programs that use `httpsig` directly |
+
+## Examples
+
+These examples use the `httpsig` package directly.
+The [`client` and `server`](#client-and-server) packages do the same work from configuration.
+
+### Signing
 
 ```go
-signer, err := httpsig.NewSigner(httpsig.Ed25519, privateKey)
+signer, err := httpsig.NewSigner(httpsig.ECDSAP384SHA384, privateKey)
 if err != nil {
 	return err
 }
@@ -39,164 +46,153 @@ err = httpsig.Sign(req, signer, httpsig.SignOptions{
 })
 ```
 
-`Sign` adds the `Signature-Input` and `Signature` fields to the request,
-merging with any signatures already present. Algorithms are always explicit;
-nothing is inferred from the key type.
+Components are the parts of the request the signature covers.
+`content-digest` covers the body, and [that field](#content-digest) has to be set before signing.
 
-## Verifying
+`Sign` adds the `Signature-Input` and `Signature` fields to the request, and keeps any signatures already there.
 
-Verification is two-phase. `ParseSignatures` parses the signatures and builds
-each signature base from the message as received. The caller then looks up
-the key, by `KeyID` or however it likes, and checks each signature against a
-policy:
+### Verifying
 
 ```go
 sigs, err := httpsig.ParseSignatures(req, nil)
 if err != nil {
-	// Malformed message.
+	return err
+}
+policy := httpsig.Policy{
+	RequiredComponents: []httpsig.Component{
+		{Name: "@method"}, {Name: "@target-uri"}, {Name: "content-digest"},
+	},
+	MaxAge: 5 * time.Minute,
 }
 for _, sig := range sigs {
-	key, err := lookupKey(sig.KeyID()) // application-defined
+	verifier, err := lookupKey(sig.KeyID()) // Your own lookup, using httpsig.NewVerifier.
 	if err != nil {
 		continue
 	}
-	err = sig.Verify(key, httpsig.Policy{
-		RequiredComponents: []httpsig.Component{
-			{Name: "@method"}, {Name: "@target-uri"}, {Name: "content-digest"},
-		},
-		MaxAge: 5 * time.Minute,
-	})
-	if err == nil {
-		// Verified.
+	if err := sig.Verify(verifier, policy); err == nil {
+		return nil // Verified.
 	}
 }
+return errors.New("no valid signature")
 ```
 
-Accessors such as `KeyID` report unverified claims from the wire until
-`Verify` succeeds. Express requirements positively: accept a request when at
-least one signature with the expected tag or key verifies. Anyone can attach
-a signature to a request, so a policy that requires every signature to verify
-is trivially broken by appending a garbage one. For the same reason, a defect
-confined to one signature is reported by that signature's `Verify`, not by
-`ParseSignatures`.
+`KeyID` and the other values read from a signature are unverified until `Verify` succeeds.
 
-Verification errors come in two classes. A `*SyntaxError` means the message
-or signature could not be parsed; servers usually answer 400. A
-`*VerificationError` means the signature parsed but is not valid for the
-message, key, or policy; servers usually answer 401. The wrapped sentinel
-errors (`ErrSignatureMismatch`, `ErrExpired`, and so on) are testable with
-`errors.Is`.
+One valid signature from an expected key is enough to accept a request.
+Anyone can add a signature to a request, so a server that requires every signature to be valid can be made to reject good requests.
 
-Servers behind a TLS-terminating proxy must set `ParseOptions.Scheme` and
-`ParseOptions.Authority` to the external values the client signed. The
-`X-Forwarded-*` fields are untrusted input and are never consulted.
+A `*SyntaxError` means the request or signature is malformed, and servers usually answer it with 400.
+A `*VerificationError` means the signature isn't valid for the request, key, or policy, and the usual answer is 401.
 
 ## Content-Digest
 
-The `httpsig` package never reads a body. A body is bound to a signature
-through `Content-Digest` (RFC 9530), and covering the `content-digest`
-component binds only that field's *value*. Binding the value to the body is a
-separate step, in `contentdigest`:
+The `httpsig` package never reads a body.
+A signature that covers `content-digest` protects only the value of the `Content-Digest` field ([RFC 9530](https://www.rfc-editor.org/rfc/rfc9530)), and the `contentdigest` package ties that value to the body.
+
+The signing side sets the field before it calls `Sign`:
 
 ```go
 value, err := contentdigest.Value(contentdigest.SHA256, body)
-req.Header.Set("Content-Digest", value) // before Sign, so the signature covers it
-
-// on the verifying side, in addition to sig.Verify:
-err = contentdigest.Verify(r.Header.Values("Content-Digest"), body, contentdigest.Supported())
+if err != nil {
+	return err
+}
+req.Header.Set("Content-Digest", value)
 ```
 
-Neither step implies the other. A verifier that requires the component and
-skips `contentdigest.Verify` accepts any body the sender chooses, and the
-signature still verifies, so the omission is silent. Every entry with a
-supported algorithm must match the body, and a field carrying only unknown
-algorithms is rejected rather than treated as absent.
+The verifying side checks the body in addition to calling `sig.Verify`:
 
-The `server` package does both steps from one policy, and is the shorter path
-for any request with a body.
+```go
+err := contentdigest.Verify(req.Header.Values("Content-Digest"), body, contentdigest.Supported())
+```
+
+A server that skips this check accepts any body, and the signature still verifies.
+The `client` and `server` packages do both steps.
 
 ## Client and server
 
-The `client` and `server` packages handle the mechanics above, driven by
-config that can live in a file. RFC 9421 gives a server no way to tell
-clients what to sign, so coordination is out-of-band: the client's profile
-and the server's policy are written separately, and agree on the covered
-components. Components are written in the RFC's own wire syntax, so a config
-file diffs directly against the `Signature-Input` header on a request:
+The client's signing profile lists the components to sign, and the server's verify policy lists the components a signature must cover.
+The two are configured separately, and the profile has to list at least what the policy requires.
+Both can live in a config file, where component names are quoted as they are in the `Signature-Input` field:
 
 ```yaml
-# profile.yaml (client)              # policy.yaml (server)
-components:                          # components:
-  - '"@method"'                      #   - '"@method"'
-  - '"@authority"'                   #   - '"@authority"'
-  - '"@path"'                        #   - '"@path"'
-keyId: acct-42                       # maxAge: 5m
-ttl: 30s                             # algorithms: [ed25519]
+# profile.yaml, on the client
+components:
+  - '"@method"'
+  - '"@authority"'
+  - '"@path"'
+  - '"@query"'
+keyId: my-key
+ttl: 30s
 ```
 
-The body is bound to the signature through `Content-Digest` (RFC 9530),
-governed by the `contentDigest` mode rather than the component list, because
-bodies come and go per request: with the default `when-body`, a POST's body
-is digested and covered while a GET signs without one — and a request that
-arrives with a body but no covered digest is rejected. One profile serves
-both request shapes.
+```yaml
+# policy.yaml, on the server
+components:
+  - '"@method"'
+  - '"@authority"'
+  - '"@path"'
+  - '"@query"'
+maxAge: 5m
+algorithms: [ecdsa-p384-sha384]
+```
+
+These load into `sigconfig.SigningProfile` and `sigconfig.VerifyPolicy`, which have JSON tags.
+For YAML, use a decoder that honors those tags, such as [`sigs.k8s.io/yaml`](https://pkg.go.dev/sigs.k8s.io/yaml).
+
+Neither file lists the body.
+By default, the client adds and signs a digest when a request has a body, and the server rejects a body without one, so one profile works for both a GET and a POST.
+
+The client wraps an `http.Client` transport:
 
 ```go
-rt, err := client.NewTransport(nil, signer, profile)
-// http.Client{Transport: rt} signs every request
+transport, err := client.NewTransport(nil, signer, profile)
+if err != nil {
+	return err
+}
+httpClient := &http.Client{Transport: transport} // Signs every request.
 ```
 
-The server side wraps a handler. The application supplies the key lookup and
-gets a typed identity back; the lookup sees the whole request, so key
-material carried in a request header (a session token, for example) needs no
-side channel:
+The server wraps a handler, and your key lookup returns the identity that goes with each key:
 
 ```go
-dir := server.KeyDirectoryFunc[User](func(r *http.Request, sig *httpsig.Signature) (httpsig.Verifier, User, error) {
-	return lookup(sig.KeyID()) // application-defined
-})
-mw, err := server.New(dir, policy)
-mux.Handle("/", mw.Wrap(handler))
-// in the handler:
-v, ok := server.FromRequest[User](r)
+keys := server.KeyDirectoryFunc[User](
+	func(r *http.Request, sig *httpsig.Signature) (httpsig.Verifier, User, error) {
+		return lookupUser(sig.KeyID()) // Your own lookup.
+	})
+middleware, err := server.New(keys, policy)
+if err != nil {
+	return err
+}
+mux.Handle("/", middleware.Wrap(handler))
 ```
 
-The types carry json tags only; for YAML files, decode with a converter that
-honors them, such as `sigs.k8s.io/yaml`.
+The handler reads that identity from the request:
+
+```go
+verified, ok := server.FromRequest[User](r) // verified.Identity is the User.
+```
 
 ## Algorithms
 
-| Registry name       | Key types                            |
-|---------------------|--------------------------------------|
-| `rsa-pss-sha512`    | `*rsa.PrivateKey`, `*rsa.PublicKey`  |
-| `rsa-v1_5-sha256`   | `*rsa.PrivateKey`, `*rsa.PublicKey`  |
-| `hmac-sha256`       | `[]byte`                             |
-| `ecdsa-p256-sha256` | `*ecdsa.PrivateKey`, `*ecdsa.PublicKey` |
+| Name | Key types |
+| --- | --- |
 | `ecdsa-p384-sha384` | `*ecdsa.PrivateKey`, `*ecdsa.PublicKey` |
-| `ed25519`           | `ed25519.PrivateKey`, `ed25519.PublicKey` |
+| `ecdsa-p256-sha256` | `*ecdsa.PrivateKey`, `*ecdsa.PublicKey` |
+| `rsa-pss-sha512` | `*rsa.PrivateKey`, `*rsa.PublicKey` |
+| `rsa-v1_5-sha256` | `*rsa.PrivateKey`, `*rsa.PublicKey` |
+| `ed25519` | `ed25519.PrivateKey`, `ed25519.PublicKey` |
+| `hmac-sha256` | `[]byte` |
 
-If a signature carries an `alg` parameter that disagrees with the verifier's
-algorithm, verification fails. This closes the algorithm-confusion class of
-attack in the primitive rather than in documentation.
+JSON Web Signature algorithms aren't supported.
+`Content-Digest` supports `sha-256` and `sha-512`.
 
-## Scope
+## Security
 
-Request messages only. Not supported: response signing, the `req` and `tr`
-component parameters, `@status`, JSON Web Signature algorithms, and the
-`Accept-Signature` field. Unsupported components and parameters are rejected
-with specific errors rather than skipped. In `Content-Digest`, only
-`sha-256` and `sha-512` are supported; the deprecated registry entries are
-deliberately absent.
-
-## Testing
-
-The test suite includes the RFC 9421 [Appendix B](https://datatracker.ietf.org/doc/html/rfc9421#appendix-B) vectors: signature bases are
-compared byte for byte against the strings printed in the RFC, the RFC's
-signature values are verified against the RFC's keys, and the deterministic
-`hmac-sha256` and `ed25519` vectors reproduce the exact `Signature-Input`
-and `Signature` fields. Benchmarks for signing and verification run with
-`go test -bench .`.
+- **Coverage.** A policy with no components accepts a signature no matter what it covers, so list every part the handler relies on.
+- **Replay.** A captured request can be sent again until its signature expires or is older than the policy's `MaxAge`. An application that can't accept a repeat has to track nonces itself.
+- **Redirects.** The client signs for any host by default, including one a server redirects it to. With `Authorities` set in the profile, it refuses to send to other hosts.
+- **Proxies.** Behind a proxy that terminates TLS, set `Scheme` and `Authority` to the values clients use, in the policy or in `httpsig.ParseOptions`, or valid signatures can fail. `X-Forwarded-*` headers are never trusted.
 
 ## License
 
-Apache-2.0
+[Apache-2.0](LICENSE)
