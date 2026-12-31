@@ -7,7 +7,7 @@
 // A client signs a request with [Sign], choosing the covered components and
 // signature parameters:
 //
-//	signer, err := httpsig.NewSigner(httpsig.Ed25519, privateKey)
+//	signer, err := httpsig.NewSigner(httpsig.ECDSAP384SHA384, privateKey)
 //	if err != nil {
 //		// ...
 //	}
